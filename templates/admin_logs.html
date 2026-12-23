@@ -15,7 +15,7 @@
 
 <body>
 
-<div class="container">
+<div class="container audit-logs-view">
 
     <div class="dashboard-header">
 
@@ -24,7 +24,7 @@
             <h1 class="dashboard-title">All Audit Logs</h1>
 
             <p class="dashboard-subtitle">
-                Immutable Hash-Chained Audit Trail | Zero Trust Monitoring
+                Immutable Hash-Chained Audit Trail | Zero Trust Security Monitoring
             </p>
 
         </div>
@@ -72,15 +72,30 @@
 
     </div>
 
-    <!-- Logs table -->
+    <!-- Logs table (Zero Horizontal Scroll, Multi-Line Hashes, Responsive Fixed Width) -->
 
-    <div class="card">
+    <div class="card" style="padding: 20px;">
 
-        <h2>Logs ({{ logs|length }})</h2>
+        <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px;">
+            <h2 style="margin: 0;">Logs ({{ logs|length }})</h2>
+        </div>
 
-        <div class="table-container">
+        <div class="audit-table-wrapper">
 
-        <table class="audit-table">
+        <table class="audit-table-fixed">
+
+            <colgroup>
+                <col style="width: 3%;">
+                <col style="width: 11%;">
+                <col style="width: 10%;">
+                <col style="width: 8%;">
+                <col style="width: 7%;">
+                <col style="width: 6%;">
+                <col style="width: 6%;">
+                <col style="width: 19%;">
+                <col style="width: 19%;">
+                <col style="width: 11%;">
+            </colgroup>
 
             <thead>
 
@@ -94,17 +109,17 @@
 
                 <th>File</th>
 
-                <th>IP</th>
+                <th>IP Address</th>
 
                 <th>Status</th>
 
-                <th>Risk</th>
+                <th>Risk Level</th>
 
-                <th>Prev Hash</th>
+                <th>Previous Hash</th>
 
-                <th>Hash</th>
+                <th>Current Hash</th>
 
-                <th>Time</th>
+                <th>Timestamp</th>
 
             </tr>
 
@@ -116,25 +131,41 @@
 
             <tr>
 
-                <td>{{ log.id }}</td>
+                <td class="col-id">{{ log.id }}</td>
 
-                <td>{{ log.email }}</td>
+                <td class="col-user">{{ log.email }}</td>
 
-                <td>{{ log.action }}</td>
+                <td class="col-action">{{ log.action }}</td>
 
-                <td>{{ log.filename or "-" }}</td>
+                <td class="col-file">{{ log.filename or "-" }}</td>
 
-                <td>{{ log.ip_address }}</td>
+                <td class="col-ip">{{ log.ip_address }}</td>
 
-                <td>{{ log.status }}</td>
+                <td>
+                    {% if log.status == 'Success' %}
+                        <span class="status-success">Success</span>
+                    {% elif log.status == 'Blocked' %}
+                        <span class="status-blocked">Blocked</span>
+                    {% else %}
+                        <span class="status-failed">{{ log.status }}</span>
+                    {% endif %}
+                </td>
 
-                <td>{{ log.risk_level }}</td>
+                <td>
+                    {% if log.risk_level == 'High' %}
+                        <span class="status-blocked">High</span>
+                    {% elif log.risk_level == 'Medium' %}
+                        <span class="status-failed">Medium</span>
+                    {% else %}
+                        <span class="status-success">Low</span>
+                    {% endif %}
+                </td>
 
-                <td class="hash-cell">{{ log.previous_hash[:12] }}…</td>
+                <td class="col-hash">{{ log.previous_hash }}</td>
 
-                <td class="hash-cell">{{ log.current_hash[:12] }}…</td>
+                <td class="col-hash">{{ log.current_hash }}</td>
 
-                <td>{{ log.timestamp|to_ist }}</td>
+                <td class="col-time">{{ log.timestamp|to_ist }}</td>
 
             </tr>
 
@@ -150,11 +181,13 @@
 
     <div class="footer">
 
-        Smart Cloud Data Protection System | Admin Console
+        Smart Cloud Data Protection System | Zero Trust Admin Console
 
     </div>
 
 </div>
+
+<script src="{{ url_for('static', filename='toast.js') }}"></script>
 
 </body>
 

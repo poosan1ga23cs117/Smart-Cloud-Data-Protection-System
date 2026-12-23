@@ -544,7 +544,7 @@ async function upload() {
 
     if (!file) {
 
-        alert("Please select a file.");
+        showToast("Please select a file.", "warning");
         return;
 
     }
@@ -564,12 +564,15 @@ async function upload() {
 
         const data = await res.json();
 
-        alert(data.message);
-
         if (res.ok) {
 
+            showToast(data.message || "File uploaded successfully.", "success");
             loadFiles();
-            location.reload();
+            setTimeout(() => location.reload(), 1200);
+
+        } else {
+
+            showToast(data.message || "Upload failed.", "error");
 
         }
 
@@ -579,7 +582,7 @@ async function upload() {
 
         console.log(err);
 
-        alert("Upload Failed");
+        showToast("Upload Failed", "error");
 
     }
 
@@ -677,7 +680,12 @@ async function loadFiles() {
 }
 
 
+const _pendingDownloads = new Set();
+
 async function download(filename) {
+
+    if (_pendingDownloads.has(filename)) return;
+    _pendingDownloads.add(filename);
 
     const url = "/download/" + USER_EMAIL + "/" + encodeURIComponent(filename);
 
@@ -700,7 +708,11 @@ async function download(filename) {
 
                     "&filename=" +
 
-                    encodeURIComponent(data.filename);
+                    encodeURIComponent(data.filename) +
+
+                    "&file_id=" +
+
+                    encodeURIComponent(data.file_id || "");
 
                 return;
 
@@ -708,20 +720,53 @@ async function download(filename) {
 
         }
 
+        if (!res.ok) {
+
+            let errMsg = "Download denied.";
+
+            try {
+
+                const errData = await res.json();
+
+                errMsg = errData.message || errMsg;
+
+            } catch (_) {}
+
+            showToast(errMsg, "error");
+            if (res.status === 401) {
+                setTimeout(() => { window.location.href = "/"; }, 1200);
+            }
+            return;
+
+        }
+
     } catch (err) {
 
         console.log(err);
+        showToast("Failed to initiate secure download.", "error");
+
+    } finally {
+
+        _pendingDownloads.delete(filename);
 
     }
-
-    // Authorized (or non-JSON response) - start the real download.
-    window.location = url;
 
 }
 
 async function deleteFile(id, filename) {
 
-    if (!confirm("Permanently delete '" + filename + "'? Deletion is irreversible.")) {
+    const confirmed = await showSecurityModal({
+        variant: "danger",
+        title: "Secure File Deletion",
+        subtitle: "Zero Trust Step-Up Verification",
+        message: "This action will permanently delete the encrypted file and all its cloud storage fragments. Deletion is irreversible and cannot be undone.",
+        filename: filename,
+        notice: "Email OTP verification is required before this file can be deleted.",
+        cancelText: "Cancel",
+        confirmText: "Verify & Proceed"
+    });
+
+    if (!confirmed) {
 
         return;
 
@@ -757,11 +802,14 @@ async function deleteFile(id, filename) {
 
         }
 
-        alert(data.message || "Delete failed.");
-
         if (res.ok) {
 
+            showToast(data.message || "File deleted.", "success");
             loadFiles();
+
+        } else {
+
+            showToast(data.message || "Delete failed.", "error");
 
         }
 
@@ -769,7 +817,7 @@ async function deleteFile(id, filename) {
 
         console.log(err);
 
-        alert("Delete Failed");
+        showToast("Delete Failed", "error");
 
     }
 
@@ -778,11 +826,24 @@ async function deleteFile(id, filename) {
 
 window.onload = function () {
 
+    try {
+        const pending = sessionStorage.getItem("sc_pending_toast");
+        if (pending) {
+            sessionStorage.removeItem("sc_pending_toast");
+            const t = JSON.parse(pending);
+            if (t && t.message && typeof showToast === "function") {
+                showToast(t.message, t.type || "success", 5000);
+            }
+        }
+    } catch (_) {}
+
     loadFiles();
 
 };
 
 </script>
+
+<script src="{{ url_for('static', filename='toast.js') }}"></script>
 
 </body>
 

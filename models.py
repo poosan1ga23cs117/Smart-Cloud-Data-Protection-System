@@ -37,6 +37,13 @@ class User(db.Model):
     # Locked until this timestamp (30 minutes by default).
     locked_until = db.Column(db.DateTime, nullable=True)
 
+    # Reason and initiator for current lock (risk_policy, brute_force, admin, etc.).
+    lock_reason = db.Column(db.String(255), nullable=True)
+
+    locked_by = db.Column(db.String(120), nullable=True)
+
+    last_risk_event_at = db.Column(db.DateTime, nullable=True)
+
     # ---------------- MFA ----------------
 
     otp = db.Column(db.String(64), nullable=True)
@@ -115,9 +122,37 @@ class User(db.Model):
 
     last_device = db.Column(db.String(300), nullable=True)
 
-    # ---------------- Roles ----------------
+    # ---------------- Roles & Status ----------------
 
     is_admin = db.Column(db.Boolean, default=False)
+
+    role = db.Column(db.String(50), default="user")
+
+    role_updated_at = db.Column(db.DateTime, nullable=True)
+
+    role_updated_by = db.Column(db.String(120), nullable=True)
+
+    # Granular file-operation access profile managed by admins:
+    # upload_only | download_only | upload_download | full_access | no_access
+    file_access_profile = db.Column(db.String(32), default="full_access", nullable=False)
+
+    permissions_updated_at = db.Column(db.DateTime, nullable=True)
+
+    permissions_updated_by = db.Column(db.String(120), nullable=True)
+
+    account_status = db.Column(db.String(20), default="active")
+
+    suspended_at = db.Column(db.DateTime, nullable=True)
+
+    suspended_by = db.Column(db.String(120), nullable=True)
+
+    suspension_reason = db.Column(db.String(255), nullable=True)
+
+    deactivated_at = db.Column(db.DateTime, nullable=True)
+
+    deactivated_by = db.Column(db.String(120), nullable=True)
+
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
 
     # ---------------- Dashboard Statistics ----------------
 
@@ -376,6 +411,16 @@ class AuditLog(db.Model):
         default=datetime.utcnow
     )
 
+    # ---------------- Extended Security Metadata ----------------
+
+    reason = db.Column(db.String(255), nullable=True)
+
+    actor_email = db.Column(db.String(120), nullable=True)
+
+    details = db.Column(db.Text, nullable=True)
+
+    metadata_hash = db.Column(db.String(64), nullable=True)
+
     # ---------------- Hash Chain ----------------
 
     previous_hash = db.Column(
@@ -397,6 +442,102 @@ class AuditLog(db.Model):
             f"{self.action} | "
             f"{self.timestamp}>"
         )
+
+
+# ============================================================
+# SERVER-SIDE STEP-UP OTP CHALLENGE & SINGLE-USE AUTHORIZATION
+# Binds each OTP challenge to user, file, session, and operation.
+# Prevents replay, cross-file reuse, and concurrent double use.
+# ============================================================
+
+class StepUpChallenge(db.Model):
+
+    __tablename__ = "stepup_challenge"
+
+    id = db.Column(db.String(36), primary_key=True)
+
+    user_id = db.Column(db.Integer, nullable=False, index=True)
+
+    email = db.Column(db.String(120), nullable=False, index=True)
+
+    session_id = db.Column(db.String(64), nullable=False, index=True)
+
+    intent = db.Column(db.String(20), nullable=False)
+
+    file_id = db.Column(db.Integer, nullable=True, index=True)
+
+    filename = db.Column(db.String(255), nullable=True)
+
+    otp_hash = db.Column(db.String(64), nullable=True)
+
+    otp_expiry = db.Column(db.DateTime, nullable=True)
+
+    attempts = db.Column(db.Integer, default=0)
+
+    resends = db.Column(db.Integer, default=0)
+
+    auth_token_hash = db.Column(db.String(64), nullable=True, index=True)
+
+    auth_expiry = db.Column(db.DateTime, nullable=True)
+
+    status = db.Column(db.String(20), default="pending", nullable=False, index=True)
+
+    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+
+    authorized_at = db.Column(db.DateTime, nullable=True)
+
+    used_at = db.Column(db.DateTime, nullable=True)
+
+    revoked_at = db.Column(db.DateTime, nullable=True)
+
+    revoked_reason = db.Column(db.String(255), nullable=True)
+
+    def set_otp(self, otp_plain, ttl_seconds=300):
+        self.otp_hash = hashlib.sha256(otp_plain.encode("utf-8")).hexdigest()
+        self.otp_expiry = datetime.utcnow() + timedelta(seconds=ttl_seconds)
+        self.attempts = 0
+
+    def is_expired(self):
+        return bool(self.otp_expiry and datetime.utcnow() > self.otp_expiry)
+
+    def verify_otp(self, otp_plain):
+        if not self.otp_hash or not self.otp_expiry:
+            return False
+        if self.is_expired():
+            return False
+        candidate = hashlib.sha256(otp_plain.encode("utf-8")).hexdigest()
+        return hmac.compare_digest(candidate, self.otp_hash)
+
+    def __repr__(self):
+        return f"<StepUpChallenge {self.id} {self.intent} {self.status}>"
+
+
+# ============================================================
+# FILE ACCESS EVENT MODEL (Rolling-Window Bulk Access Detection)
+# ============================================================
+
+class FileAccessEvent(db.Model):
+
+    __tablename__ = "file_access_event"
+
+    id = db.Column(db.Integer, primary_key=True)
+
+    user_id = db.Column(db.Integer, nullable=False, index=True)
+
+    email = db.Column(db.String(120), nullable=False, index=True)
+
+    file_id = db.Column(db.Integer, nullable=False, index=True)
+
+    filename = db.Column(db.String(255), nullable=True)
+
+    action = db.Column(db.String(50), default="download", nullable=False)
+
+    ip_address = db.Column(db.String(50), nullable=True)
+
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, index=True)
+
+    def __repr__(self):
+        return f"<FileAccessEvent user={self.user_id} file={self.file_id} {self.created_at}>"
 
 
 # ============================================================
@@ -457,6 +598,22 @@ def migrate_database():
             "password_otp_attempts": "password_otp_attempts INTEGER DEFAULT 0",
             "password_otp_resends": "password_otp_resends INTEGER DEFAULT 0",
             "auth_version": "auth_version INTEGER DEFAULT 0",
+            "role": "role VARCHAR(50) DEFAULT 'user'",
+            "role_updated_at": "role_updated_at DATETIME",
+            "role_updated_by": "role_updated_by VARCHAR(120)",
+            "account_status": "account_status VARCHAR(20) DEFAULT 'active'",
+            "suspended_at": "suspended_at DATETIME",
+            "suspended_by": "suspended_by VARCHAR(120)",
+            "suspension_reason": "suspension_reason VARCHAR(255)",
+            "deactivated_at": "deactivated_at DATETIME",
+            "deactivated_by": "deactivated_by VARCHAR(120)",
+            "created_at": "created_at DATETIME",
+            "lock_reason": "lock_reason VARCHAR(255)",
+            "locked_by": "locked_by VARCHAR(120)",
+            "last_risk_event_at": "last_risk_event_at DATETIME",
+            "file_access_profile": "file_access_profile VARCHAR(32) DEFAULT 'full_access'",
+            "permissions_updated_at": "permissions_updated_at DATETIME",
+            "permissions_updated_by": "permissions_updated_by VARCHAR(120)",
         }
         for col, sql in user_additions.items():
             if col not in user_cols:
@@ -471,6 +628,26 @@ def migrate_database():
             add_column(
                 "audit_log",
                 "user_id INTEGER",
+            )
+        if "reason" not in log_cols:
+            add_column(
+                "audit_log",
+                "reason VARCHAR(255)",
+            )
+        if "actor_email" not in log_cols:
+            add_column(
+                "audit_log",
+                "actor_email VARCHAR(120)",
+            )
+        if "details" not in log_cols:
+            add_column(
+                "audit_log",
+                "details TEXT",
+            )
+        if "metadata_hash" not in log_cols:
+            add_column(
+                "audit_log",
+                "metadata_hash VARCHAR(64)",
             )
         if "previous_hash" not in log_cols:
             add_column(
@@ -512,4 +689,37 @@ def migrate_database():
             prev = log.current_hash
 
     if changed:
+        db.session.commit()
+
+    # ---- Synchronize roles, permissions, status, and high-risk locks ----
+    from config import Config
+
+    existing_users = User.query.all()
+    users_changed = False
+    for u in existing_users:
+        if not u.account_status:
+            u.account_status = "active"
+            users_changed = True
+        if not u.role:
+            u.role = "admin" if u.is_admin else "user"
+            users_changed = True
+        elif u.is_admin and u.role != "admin":
+            u.role = "admin"
+            users_changed = True
+        if not u.file_access_profile:
+            u.file_access_profile = "full_access"
+            users_changed = True
+        if not u.created_at:
+            u.created_at = datetime.utcnow()
+            users_changed = True
+        # Safely lock existing accounts whose persisted risk_score >= threshold
+        # WITHOUT lowering their score or granting access.
+        if (u.risk_score or 0) >= Config.RISK_HIGH_THRESHOLD and not u.account_locked:
+            u.account_locked = True
+            u.lock_time = u.lock_time or datetime.utcnow()
+            u.locked_until = None  # Risk lock does not auto-expire until recovery
+            u.lock_reason = u.lock_reason or "Risk score at or above configured threshold"
+            u.locked_by = u.locked_by or "system:risk_policy"
+            users_changed = True
+    if users_changed:
         db.session.commit()

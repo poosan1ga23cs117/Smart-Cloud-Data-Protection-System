@@ -27,12 +27,15 @@ for backward compatibility.
 
 import hashlib
 import hmac
+import logging
 import os
 
 from Crypto.Cipher import AES
 from Crypto.Random import get_random_bytes
 
 from config import Config
+
+logger = logging.getLogger("crypto")
 
 # ------------------------------------------------------------
 # Format constants
@@ -145,6 +148,7 @@ def encrypt_bytes(data):
 
 def encrypt_file(input_path, output_path=None):
     """Encrypts a file. Returns path to the encrypted file."""
+    logger.info("[ENCRYPTION] AES-256-GCM encryption initiated")
     with open(input_path, "rb") as f:
         data = f.read()
 
@@ -152,6 +156,7 @@ def encrypt_file(input_path, output_path=None):
     out = output_path or input_path + ".enc"
     with open(out, "wb") as f:
         f.write(blob)
+    logger.info("[ENCRYPTION] AES-256-GCM encryption completed")
     return out
 
 
@@ -247,13 +252,19 @@ def _decrypt_legacy(blob):
 
 def decrypt_file(encrypted_path, output_path=None):
     """Decrypts a file. Returns path to the decrypted file."""
+    logger.info("[DECRYPTION] AES-256-GCM decryption initiated")
     with open(encrypted_path, "rb") as f:
         blob = f.read()
 
-    plaintext = decrypt_bytes(blob)
+    try:
+        plaintext = decrypt_bytes(blob)
+    except IntegrityError:
+        logger.error("[DECRYPTION] AES-256-GCM / HMAC integrity verification failed")
+        raise
     out = output_path or encrypted_path.replace(".enc", "")
     with open(out, "wb") as f:
         f.write(plaintext)
+    logger.info("[DECRYPTION] AES-256-GCM decryption completed")
     return out
 
 
@@ -306,6 +317,7 @@ def split_file(path, part_size=None):
             pass
         parts.append(part_path)
 
+    logger.info("[FRAGMENTATION] Encrypted fragments generated: %d", len(parts))
     return parts
 
 
@@ -315,4 +327,5 @@ def merge_files(part_paths, output_path):
         for part in part_paths:
             with open(part, "rb") as f:
                 out.write(f.read())
+    logger.info("[RECONSTRUCTION] Encrypted file reconstructed (fragments=%d)", len(part_paths))
     return output_path

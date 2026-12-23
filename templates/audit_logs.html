@@ -17,7 +17,7 @@
 
 <body>
 
-<div class="container">
+<div class="container audit-logs-view">
 
     <div class="dashboard-header">
 
@@ -118,9 +118,9 @@
 
         </p>
 
-        <div class="table-container">
+        <div class="audit-table-wrapper">
 
-        <table class="audit-table">
+        <table class="audit-table-fixed">
 
             <thead>
 
@@ -254,15 +254,15 @@
 
                 </td>
 
-                <td class="hash-cell">
+                <td class="col-hash">
 
-                    {{ log.previous_hash[:16] }}…
+                    {{ log.previous_hash }}
 
                 </td>
 
-                <td class="hash-cell">
+                <td class="col-hash">
 
-                    {{ log.current_hash[:16] }}…
+                    {{ log.current_hash }}
 
                 </td>
 
@@ -300,6 +300,8 @@
     </div>
 
 </div>
+
+<script src="/static/toast.js"></script>
 
 </body>
 

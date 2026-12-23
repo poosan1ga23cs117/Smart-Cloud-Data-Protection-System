@@ -38,16 +38,52 @@ the system remains fully usable for local demos and testing.
 import base64
 import logging
 import os
+import re
 import smtplib
 import threading
+import time
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
+from email.utils import formataddr, parseaddr
 
 from config import Config
 
 logger = logging.getLogger("email_service")
 
-PROJECT_NAME = "Smart Cloud Security"
+PROJECT_NAME = "Smart Cloud"
+_alert_cache = {}
+_alert_cache_lock = threading.Lock()
+
+
+def _should_send_alert(dedup_key, cooldown_seconds=None):
+    """Prevents duplicate/flooded notifications for the same security event."""
+    if not dedup_key:
+        return True
+    cooldown = (
+        int(cooldown_seconds)
+        if cooldown_seconds is not None
+        else int(getattr(Config, "ALERT_COOLDOWN_SECONDS", 120))
+    )
+    if cooldown <= 0:
+        return True
+    now = time.monotonic()
+    with _alert_cache_lock:
+        # Opportunistic pruning to keep memory bounded
+        if len(_alert_cache) > 2000:
+            stale = [k for k, ts in _alert_cache.items() if now - ts > cooldown]
+            for k in stale:
+                _alert_cache.pop(k, None)
+        last = _alert_cache.get(dedup_key)
+        if last is not None and (now - last) < cooldown:
+            return False
+        _alert_cache[dedup_key] = now
+        return True
+
+
+def reset_alert_cooldowns():
+    """Clears in-memory alert deduplication cache (for tests)."""
+    with _alert_cache_lock:
+        _alert_cache.clear()
 
 # Inline SVG cloud logo (self-contained, no external assets needed
 # in email clients which often block remote images).
@@ -180,31 +216,41 @@ class EmailService:
             return False
 
         try:
+            _, envelope_from = parseaddr(Config.MAIL_FROM or "")
+            _, username_addr = parseaddr(Config.MAIL_USERNAME or "")
+            if not envelope_from or envelope_from == "no-reply@smartcloud.local":
+                envelope_from = username_addr or envelope_from or Config.MAIL_FROM
             msg = MIMEMultipart("alternative")
             msg["Subject"] = subject
-            msg["From"] = Config.MAIL_FROM
+            msg["From"] = formataddr((PROJECT_NAME, envelope_from))
             msg["To"] = to_email
-            msg.attach(MIMEText(body, "plain"))
+            plain_text = re.sub(r"<[^>]+>", " ", body)
+            plain_text = re.sub(r"\s+", " ", plain_text).strip()
+            msg.attach(MIMEText(plain_text, "plain", "utf-8"))
             msg.attach(
                 MIMEText(
                     _html_template(subject, body),
                     "html",
+                    "utf-8",
                 )
             )
 
-            server = smtplib.SMTP(Config.MAIL_SERVER, Config.MAIL_PORT)
+            server = smtplib.SMTP(Config.MAIL_SERVER, Config.MAIL_PORT, timeout=15)
             if Config.MAIL_USE_TLS:
                 server.starttls()
             if Config.MAIL_USERNAME:
                 server.login(Config.MAIL_USERNAME, Config.MAIL_PASSWORD)
-            server.sendmail(Config.MAIL_FROM, [to_email], msg.as_string())
+            server.sendmail(envelope_from, [to_email], msg.as_string())
             server.quit()
+            logger.info("[EMAIL] Security notification sent (Subject=%s)", subject)
             return True
-        except Exception:  # noqa: BLE001
-            # Log the full exception/traceback so delivery failures are
-            # visible on the server. Never expose the OTP in the message.
-            logger.exception(
-                "[MAIL ERROR] Failed to send email to %s", to_email
+        except Exception as exc:  # noqa: BLE001
+            # Log only safe error metadata - never OTP values or SMTP secrets.
+            logger.error(
+                "[MAIL ERROR] Failed to send email to %s | Subject=%s | Error=%s",
+                to_email,
+                subject,
+                type(exc).__name__,
             )
             return False
 
@@ -374,6 +420,54 @@ def send_password_change_otp(to_email, otp, ttl_seconds=None):
     )
 
 
+def send_password_reset_otp(to_email, otp, ttl_seconds=None):
+    """OTP required to authorize a Forgot Password recovery request."""
+    ttl = ttl_seconds or getattr(Config, "OTP_TTL_SECONDS", 300)
+    minutes = max(1, round(ttl / 60))
+    validity = f"OTP valid for {minutes} minute"
+    if minutes > 1:
+        validity += "s"
+    body = (
+        f"<p>Hi {_html_escape(to_email)},</p>"
+        "<p>A request was made to <b>reset your account password</b>. "
+        "Enter the six-digit one-time password below to verify your identity.</p>"
+        f"{_otp_box(otp, validity)}"
+        "<p style='font-size:13px;color:#64748B;'>"
+        "Never share this OTP with anyone. Our team will never ask for it.</p>"
+        "<p>If you did not request a password reset, you can safely ignore "
+        "this email — your password will not be changed.</p>"
+    )
+    return service.send(
+        to_email, "Password Reset Verification OTP", body
+    )
+
+
+def alert_password_reset(to_email, ip, timestamp=None, browser=None, os_name=None):
+    """Security notification sent after a successful Forgot Password reset."""
+    info = _info_rows([
+        ("Event Type", "Password Reset Completed"),
+        ("Time", timestamp or "N/A"),
+        ("IP Address", ip or "Unknown"),
+        ("Browser", browser or "Unknown"),
+        ("Operating System", os_name or "Unknown"),
+        ("Action Taken", "Password updated; all active sessions invalidated"),
+    ])
+    body = (
+        f"<p>Hi {_html_escape(to_email)},</p>"
+        "<p>Your <b>Smart Cloud</b> account password was <b>reset</b> using "
+        "verified email OTP recovery. All previous sessions and pending "
+        "authorizations have been invalidated.</p>"
+        f"{info}"
+        "<p style='font-size:13px;color:#64748B;'>"
+        "If you did not perform this reset, contact your administrator immediately.</p>"
+    )
+    send_alert(
+        to_email,
+        "Password Reset Completed",
+        body,
+    )
+
+
 def send_alert(to_email, subject, body):
     service.send_async(to_email, subject, body)
 
@@ -515,26 +609,65 @@ def alert_risk_mfa(to_email, ip, device, score):
     )
 
 
-def alert_account_locked(to_email, attempts, locked_until=None):
-    info = _info_rows([
-        ('Failed Attempts', attempts),
-        ('Locked Until', locked_until),
-    ])
+def alert_account_locked(
+    to_email,
+    attempts=0,
+    locked_until=None,
+    reason=None,
+    risk_score=None,
+    threshold=None,
+    ip=None,
+    device=None,
+    browser=None,
+    timestamp=None,
+):
+    if not _should_send_alert(f"lock:{to_email}:{reason or 'default'}", 60):
+        return
+    eff_threshold = threshold if threshold is not None else getattr(Config, "RISK_HIGH_THRESHOLD", 80)
+    rows = [
+        ("Account Email", to_email),
+        ("Reason", reason or f"Account locked after {attempts} failed login attempts"),
+    ]
+    if risk_score is not None:
+        rows.append(("Current Risk Score", f"{risk_score}"))
+    rows.append(("Risk Threshold", f"{eff_threshold}"))
+    if attempts:
+        rows.append(("Failed Attempts", attempts))
+    if locked_until:
+        rows.append(("Locked Until", locked_until))
+    if timestamp:
+        rows.append(("Date & Time", timestamp))
+    if ip:
+        rows.append(("IP Address", ip))
+    if browser or device:
+        rows.append(("Device / Browser", f"{browser or 'Unknown'} | {device or 'Unknown'}"))
+    info = _info_rows(rows)
     body = (
         f"<p>Hi {_html_escape(to_email)},</p>"
-        f"<p>Your account has been <b>locked</b> after "
-        f"{attempts} failed login attempts.</p>"
+        "<p>Your <b>Smart Cloud</b> account has been <b>immediately locked</b> "
+        "by our Zero Trust security policy.</p>"
         f"{info}"
-        "<p>An unlock OTP was sent to your email so you can verify your "
-        "identity and regain access immediately.</p>"
+        "<p><b>Recovery Instructions:</b> All active sessions and pending file "
+        "operations have been invalidated. To recover access, request an email "
+        "OTP from the login page (<i>Forgot password? Or account locked?</i>) "
+        "or contact an authorized administrator.</p>"
         "<p style='font-size:13px;color:#64748B;'>"
-        "If you did not make these attempts, someone may be trying to "
-        "access your account. Change your password after unlocking.</p>"
+        "If you did not trigger this activity, change your password immediately "
+        "after recovering your account.</p>"
     )
     send_alert(
         to_email,
-        "Account Locked",
+        "Account Locked - Security Alert",
         body,
+    )
+    notify_admin(
+        "[ALERT] Account Locked",
+        f"User      : {to_email}\n"
+        f"Reason    : {reason or 'Brute-force / security policy'}\n"
+        f"Risk Score: {risk_score if risk_score is not None else 'N/A'} "
+        f"(Threshold: {eff_threshold})\n"
+        f"IP        : {ip or 'Unknown'}\n"
+        f"Time      : {timestamp or 'N/A'}",
     )
 
 
@@ -747,12 +880,14 @@ def alert_repeated_password_change_attempts(to_email):
 
 
 def alert_multiple_otp_failures(to_email, operation):
+    if not _should_send_alert(f"otpfail:{to_email}:{operation}"):
+        return
     body = (
         f"<p>Hi {_html_escape(to_email)},</p>"
         f"<p>Multiple invalid OTP attempts were made for the "
         f"<b>{_html_escape(operation)}</b> operation on your account.</p>"
-        "<p>A fresh OTP has been sent to your email so the operation can "
-        "be completed securely.</p>"
+        "<p>Further attempts have been restricted temporarily for your "
+        "protection.</p>"
         "<p style='font-size:13px;color:#64748B;'>"
         "If it was not you, someone may be trying to access your account. "
         "Change your password immediately.</p>"
@@ -761,4 +896,399 @@ def alert_multiple_otp_failures(to_email, operation):
         to_email,
         "Multiple Invalid OTP Attempts",
         body,
+    )
+    notify_admin(
+        "[ALERT] Multiple Invalid OTP Attempts",
+        f"User : {to_email}\nOperation : {operation}\n"
+        "Multiple invalid OTP submissions were detected.",
+    )
+
+
+# ------------------------------------------------------------
+# ADDITIONAL ZERO TRUST SECURITY ALERTS
+# ------------------------------------------------------------
+
+def alert_registration_verified(to_email, ip=None, timestamp=None):
+    info = _info_rows([
+        ("Account Email", to_email),
+        ("Time", timestamp or "N/A"),
+        ("IP Address", ip or "Unknown"),
+        ("Status", "Email Verified - Account Active"),
+    ])
+    body = (
+        f"<p>Hi {_html_escape(to_email)},</p>"
+        "<p>Your email address has been <b>verified</b> and your Smart Cloud "
+        "account is now active with Zero Trust protection enabled.</p>"
+        f"{info}"
+        "<p style='font-size:13px;color:#64748B;'>"
+        "Recommended action: Store sensitive files securely and never share "
+        "your password or one-time passwords.</p>"
+    )
+    send_alert(to_email, "Welcome to Smart Cloud - Email Verified", body)
+
+
+def alert_risk_threshold_reached(
+    to_email,
+    risk_score,
+    threshold,
+    reason,
+    ip=None,
+    device=None,
+    browser=None,
+    timestamp=None,
+):
+    if not _should_send_alert(f"risk_thresh:{to_email}", 60):
+        return
+    info = _info_rows([
+        ("Event Type", "Risk Score Threshold Reached"),
+        ("User Email", to_email),
+        ("Risk Score", f"{risk_score} (Threshold: {threshold})"),
+        ("Reason", reason),
+        ("Date & Time", timestamp or "N/A"),
+        ("IP Address", ip or "Unknown"),
+        ("Device / Browser", f"{browser or 'Unknown'} | {device or 'Unknown'}"),
+        ("Action Taken", "Account locked, active sessions & OTPs invalidated"),
+        ("Recommended Action", "Complete email OTP recovery or contact admin"),
+    ])
+    body = (
+        f"<p>Hi {_html_escape(to_email)},</p>"
+        "<p>Your account's risk score has <b>reached or exceeded</b> the "
+        f"configured High Risk threshold ({_html_escape(threshold)}).</p>"
+        f"{info}"
+    )
+    send_alert(to_email, "High Risk Threshold Reached - Account Locked", body)
+
+
+def alert_account_recovered(
+    to_email,
+    method="Email OTP Recovery",
+    risk_score=None,
+    ip=None,
+    browser=None,
+    timestamp=None,
+):
+    info = _info_rows([
+        ("Event Type", "Account Recovered"),
+        ("User Email", to_email),
+        ("Recovery Method", method),
+        ("Current Risk Score", f"{risk_score}" if risk_score is not None else "N/A"),
+        ("Date & Time", timestamp or "N/A"),
+        ("IP Address", ip or "Unknown"),
+        ("Browser", browser or "Unknown"),
+        ("Action Taken", "Account unlocked; prior sessions remain invalidated"),
+        ("Recommended Action", "Review recent audit logs and change password if unsure"),
+    ])
+    body = (
+        f"<p>Hi {_html_escape(to_email)},</p>"
+        "<p>Your <b>Smart Cloud</b> account has been <b>successfully recovered</b>. "
+        "Any previously invalidated sessions remain signed out.</p>"
+        f"{info}"
+    )
+    send_alert(to_email, "Account Recovered Successfully", body)
+
+
+def alert_rate_limit_exceeded(to_email, ip, endpoint, timestamp=None, risk_score=None):
+    key = f"ratelimit:{to_email or ip}:{endpoint}"
+    if not _should_send_alert(key):
+        return
+    rows = [
+        ("Event Type", "IP Rate Limit Violation"),
+        ("User Email", to_email or "Unauthenticated"),
+        ("Endpoint", endpoint),
+        ("IP Address", ip or "Unknown"),
+        ("Date & Time", timestamp or "N/A"),
+        ("Action Taken", "Request blocked (HTTP 429)"),
+        ("Recommended Action", "Slow down requests or review suspicious activity"),
+    ]
+    if risk_score is not None:
+        rows.append(("Risk Score", f"{risk_score}"))
+    if to_email:
+        body = (
+            f"<p>Hi {_html_escape(to_email)},</p>"
+            "<p>Excessive requests were detected and blocked by rate limiting.</p>"
+            f"{_info_rows(rows)}"
+        )
+        send_alert(to_email, "Rate Limit Exceeded - Security Notice", body)
+    notify_admin(
+        "[ALERT] IP Rate Limit Violation",
+        f"User    : {to_email or 'Unauthenticated'}\n"
+        f"IP      : {ip or 'Unknown'}\n"
+        f"Endpoint: {endpoint}\n"
+        f"Time    : {timestamp or 'N/A'}",
+    )
+
+
+def alert_unauthorized_file_access(
+    to_email,
+    filename,
+    operation,
+    ip=None,
+    timestamp=None,
+    risk_score=None,
+    owner_email=None,
+):
+    if not _should_send_alert(f"unauth:{to_email}:{filename}:{operation}", 60):
+        return
+    info = _info_rows([
+        ("Event Type", "Unauthorized File Access Attempt"),
+        ("User Email", to_email),
+        ("File Name", filename or "-"),
+        ("Operation", operation),
+        ("IP Address", ip or "Unknown"),
+        ("Date & Time", timestamp or "N/A"),
+        ("Risk Score", f"{risk_score}" if risk_score is not None else "N/A"),
+        ("Action Taken", "Access denied (HTTP 403) and logged"),
+        ("Recommended Action", "Review your account activity and contact admin if unexpected"),
+    ])
+    body = (
+        f"<p>Hi {_html_escape(to_email)},</p>"
+        "<p>An <b>unauthorized file access attempt</b> was blocked on your account.</p>"
+        f"{info}"
+    )
+    send_alert(to_email, "Unauthorized File Access Blocked", body)
+    if owner_email and owner_email != to_email:
+        owner_body = (
+            f"<p>Hi {_html_escape(owner_email)},</p>"
+            f"<p>An unauthorized user attempted to <b>{_html_escape(operation)}</b> "
+            f"your protected file <b>{_html_escape(filename)}</b>. The request was blocked.</p>"
+            f"{_info_rows([('Time', timestamp or 'N/A'), ('IP Address', ip or 'Unknown'), ('Action Taken', 'Blocked (HTTP 403)')])}"
+        )
+        send_alert(owner_email, "Protected File Access Attempt Blocked", owner_body)
+    notify_admin(
+        "[ALERT] Unauthorized File Access Attempt",
+        f"Actor   : {to_email}\nOwner   : {owner_email or 'Unknown'}\n"
+        f"File    : {filename}\nOp      : {operation}\n"
+        f"IP      : {ip or 'Unknown'}\nRisk    : {risk_score}",
+    )
+
+
+def _send_admin_user_notice(to_email, subject, body, dedup_key):
+    """Sends an administrator-triggered security email synchronously so
+    delivery failures are accurately detected and audited without reversing
+    the committed security restriction.
+    """
+    if not _should_send_alert(dedup_key, cooldown_seconds=5):
+        return True
+    return bool(service.send(to_email, subject, body))
+
+
+def alert_permissions_changed(
+    to_email,
+    admin_email,
+    old_profile_label,
+    new_profile_label,
+    ip=None,
+    timestamp=None,
+):
+    info = _info_rows([
+        ("Security Event", "File Access Permissions Changed"),
+        ("Account Email", to_email),
+        ("Date & Time (IST)", timestamp or "N/A"),
+        ("Action Performed", "Administrator updated file access permissions"),
+        ("Previous Permissions", old_profile_label),
+        ("Updated Permissions", new_profile_label),
+        ("Updated Account Status", "Active"),
+        ("Reason", "Administrative access policy update"),
+        ("Recommended Next Steps", "Review your allowed operations or contact your administrator"),
+    ])
+    body = (
+        f"<p>Hi {_html_escape(to_email)},</p>"
+        "<p>An authorized administrator has updated your cloud file access permissions.</p>"
+        f"{info}"
+    )
+    return _send_admin_user_notice(
+        to_email,
+        "Account File Permissions Updated",
+        body,
+        f"adm_perm:{to_email}:{old_profile_label}:{new_profile_label}",
+    )
+
+
+def alert_admin_account_suspended(to_email, reason=None, timestamp=None, event_id=None):
+    """Security email sent when an administrator suspends an account."""
+    clean_reason = (reason or "Administrative suspension")[:160]
+    info = _info_rows([
+        ("Security Event", "Account Suspended"),
+        ("Account Email", to_email),
+        ("Date & Time (IST)", timestamp or "N/A"),
+        ("Action Performed", "Account suspended and active sessions terminated"),
+        ("Updated Account Status", "Suspended"),
+        ("Reason", clean_reason),
+        ("Recommended Next Steps", "Contact your administrator to request account reactivation"),
+    ])
+    body = (
+        f"<p>Hi {_html_escape(to_email)},</p>"
+        "<p>Your Smart Cloud account has been suspended by an authorized administrator. "
+        "All active sessions have been terminated. Your stored files remain protected. "
+        "Please contact your administrator to request account reactivation.</p>"
+        f"{info}"
+    )
+    return _send_admin_user_notice(
+        to_email,
+        "Account Suspended - Security Notice",
+        body,
+        f"adm_suspend:{to_email}:{event_id or timestamp or ''}",
+    )
+
+
+def alert_admin_account_activated(to_email, timestamp=None, event_id=None):
+    """Security email sent when an administrator reactivates a suspended account."""
+    info = _info_rows([
+        ("Security Event", "Account Reactivated"),
+        ("Account Email", to_email),
+        ("Date & Time (IST)", timestamp or "N/A"),
+        ("Action Performed", "Administrator restored account access"),
+        ("Updated Account Status", "Active"),
+        ("Reason", "Administrator reactivation approval"),
+        ("Recommended Next Steps", "Sign in with your credentials; previous sessions remain invalidated"),
+    ])
+    body = (
+        f"<p>Hi {_html_escape(to_email)},</p>"
+        "<p>Your Smart Cloud account has been <b>reactivated</b> by an authorized administrator. "
+        "For your security, previously invalidated sessions remain signed out and a fresh login is required.</p>"
+        f"{info}"
+    )
+    return _send_admin_user_notice(
+        to_email,
+        "Account Reactivated - Security Notice",
+        body,
+        f"adm_activate:{to_email}:{event_id or timestamp or ''}",
+    )
+
+
+def alert_admin_account_unlocked(to_email, timestamp=None):
+    """Security email sent when an administrator unlocks a locked account."""
+    info = _info_rows([
+        ("Security Event", "Account Unlocked"),
+        ("Account Email", to_email),
+        ("Date & Time (IST)", timestamp or "N/A"),
+        ("Action Performed", "Administrator cleared account lock"),
+        ("Updated Account Status", "Active (Unlocked)"),
+        ("Reason", "Administrator lock review"),
+        ("Recommended Next Steps", "Sign in securely and review your recent audit activity"),
+    ])
+    body = (
+        f"<p>Hi {_html_escape(to_email)},</p>"
+        "<p>An authorized administrator has <b>unlocked</b> your Smart Cloud account. "
+        "A fresh login is required to access your files.</p>"
+        f"{info}"
+    )
+    return _send_admin_user_notice(
+        to_email,
+        "Account Unlocked - Security Notice",
+        body,
+        f"adm_unlock:{to_email}",
+    )
+
+
+def alert_admin_role_changed(to_email, old_role, new_role, timestamp=None):
+    """Security email sent when an administrator changes a user's role."""
+    info = _info_rows([
+        ("Security Event", "Account Role Changed"),
+        ("Account Email", to_email),
+        ("Date & Time (IST)", timestamp or "N/A"),
+        ("Action Performed", "Administrator updated account role"),
+        ("Previous Role", str(old_role).title()),
+        ("Updated Role", str(new_role).title()),
+        ("Updated Account Status", "Active"),
+        ("Reason", "Role-Based Access Control update"),
+        ("Recommended Next Steps", "Sign in again; active sessions were invalidated for security"),
+    ])
+    body = (
+        f"<p>Hi {_html_escape(to_email)},</p>"
+        "<p>An authorized administrator has updated your account role. "
+        "All existing sessions were invalidated to enforce the new role immediately.</p>"
+        f"{info}"
+    )
+    return _send_admin_user_notice(
+        to_email,
+        "Account Role Updated - Security Notice",
+        body,
+        f"adm_role:{to_email}:{old_role}:{new_role}",
+    )
+
+
+def alert_admin_sessions_revoked(to_email, timestamp=None):
+    """Security email sent when an administrator revokes all active sessions."""
+    info = _info_rows([
+        ("Security Event", "Active Sessions Revoked"),
+        ("Account Email", to_email),
+        ("Date & Time (IST)", timestamp or "N/A"),
+        ("Action Performed", "Administrator invalidated all active sessions and pending OTPs"),
+        ("Updated Account Status", "Active (Re-authentication required)"),
+        ("Reason", "Administrative session termination"),
+        ("Recommended Next Steps", "Sign in again and verify your recent audit logs"),
+    ])
+    body = (
+        f"<p>Hi {_html_escape(to_email)},</p>"
+        "<p>All active sessions and pending authorizations for your Smart Cloud account "
+        "have been <b>revoked</b> by an authorized administrator.</p>"
+        f"{info}"
+    )
+    return _send_admin_user_notice(
+        to_email,
+        "Active Sessions Revoked - Security Notice",
+        body,
+        f"adm_revoke:{to_email}",
+    )
+
+
+def alert_admin_risk_reset(to_email, old_score, timestamp=None):
+    """Security email sent when an administrator resets a user's risk score."""
+    info = _info_rows([
+        ("Security Event", "Risk Score Reset"),
+        ("Account Email", to_email),
+        ("Date & Time (IST)", timestamp or "N/A"),
+        ("Action Performed", f"Risk score reset from {old_score} to 0"),
+        ("Updated Account Status", "Active"),
+        ("Reason", "Verified after administrator security review"),
+        ("Recommended Next Steps", "Continue following Zero Trust security practices"),
+    ])
+    body = (
+        f"<p>Hi {_html_escape(to_email)},</p>"
+        "<p>An authorized administrator has reviewed your account security status and "
+        "reset your risk score to <b>0 (Low Risk)</b>.</p>"
+        f"{info}"
+    )
+    return _send_admin_user_notice(
+        to_email,
+        "Account Risk Score Reset - Security Notice",
+        body,
+        f"adm_risk_reset:{to_email}",
+    )
+
+
+def alert_bulk_file_access(
+    to_email,
+    file_count,
+    window_seconds,
+    filename=None,
+    ip=None,
+    timestamp=None,
+    risk_score=None,
+):
+    if not _should_send_alert(f"bulk:{to_email}", 60):
+        return
+    info = _info_rows([
+        ("Event Type", "Suspicious Bulk File Access Detected"),
+        ("User Email", to_email),
+        ("Distinct Files Accessed", f"{file_count} within {window_seconds} seconds"),
+        ("Triggered On File", filename or "-"),
+        ("IP Address", ip or "Unknown"),
+        ("Date & Time", timestamp or "N/A"),
+        ("Risk Score", f"{risk_score}" if risk_score is not None else "N/A"),
+        ("Action Taken", "Further downloads blocked and risk score increased"),
+        ("Recommended Action", "Verify this activity was authorized or change your password"),
+    ])
+    body = (
+        f"<p>Hi {_html_escape(to_email)},</p>"
+        "<p><b>Suspicious bulk file retrieval</b> was detected on your account "
+        "and blocked by Zero Trust security controls.</p>"
+        f"{info}"
+    )
+    send_alert(to_email, "Suspicious Bulk File Access Detected", body)
+    notify_admin(
+        "[ALERT] Suspicious Bulk File Access",
+        f"User  : {to_email}\nFiles : {file_count} in {window_seconds}s\n"
+        f"File  : {filename or '-'}\nIP    : {ip or 'Unknown'}\nRisk  : {risk_score}",
     )

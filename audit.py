@@ -19,7 +19,7 @@ from datetime import datetime
 from flask import has_request_context, request
 
 from models import AuditLog, db
-from security import get_risk_level
+from security import get_client_ip, get_device, get_risk_level
 
 GENESIS_HASH = "GENESIS"
 
@@ -28,6 +28,22 @@ import json
 import logging
 
 logger = logging.getLogger("audit")
+
+
+def compute_metadata_hash(current_hash, reason=None, actor_email=None, details=None):
+    """SHA-256 over extended metadata fields chained to current_hash.
+
+    Kept separate from current_hash so existing 10-field historical audit
+    entries remain 100% compatible while new metadata is tamper-evident.
+    """
+    canonical = "|".join([
+        str(current_hash or ""),
+        str(reason or ""),
+        str(actor_email or ""),
+        str(details or ""),
+    ])
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
 
 def compute_log_hash(
     previous_hash,
@@ -57,17 +73,23 @@ def compute_log_hash(
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
-def log_activity(email, action, filename=None, status="Success", user_id=None, risk_score=None):
-    """
-    Stores an immutable hash-chained audit log entry.
+def log_activity(
+    email,
+    action,
+    filename=None,
+    status="Success",
+    user_id=None,
+    risk_score=None,
+    reason=None,
+    actor_email=None,
+    details=None,
+):
+    """Stores an immutable hash-chained audit log entry.
     Returns the created AuditLog object.
     """
     if has_request_context():
-        forwarded = request.headers.get("X-Forwarded-For")
-        ip = forwarded.split(",")[0].strip() if forwarded else (
-            request.remote_addr or "Unknown"
-        )
-        device = request.headers.get("User-Agent", "Unknown")
+        ip = get_client_ip()
+        device = get_device()
     else:
         ip = "Unknown"
         device = "Unknown"
@@ -82,18 +104,24 @@ def log_activity(email, action, filename=None, status="Success", user_id=None, r
     timestamp = datetime.utcnow()
 
     user = None
+    explicit_risk = risk_score is not None
     if risk_score is None:
         risk_score = 0
-    risk_level = "Low"
     if email:
         from models import User
         user = User.query.filter_by(email=email).first()
         if user:
             if user_id is None:
                 user_id = user.id
-            if risk_score == 0:
-                risk_score = user.risk_score
-            risk_level = get_risk_level(risk_score)
+            if not explicit_risk:
+                risk_score = user.risk_score or 0
+    risk_level = get_risk_level(risk_score)
+
+    details_str = None
+    if details is not None:
+        details_str = (
+            details if isinstance(details, str) else json.dumps(details, sort_keys=True)
+        )
 
     current_hash = compute_log_hash(
         previous_hash,
@@ -107,6 +135,12 @@ def log_activity(email, action, filename=None, status="Success", user_id=None, r
         user_id=user_id,
         risk_score=risk_score,
     )
+    meta_hash = compute_metadata_hash(
+        current_hash,
+        reason=reason,
+        actor_email=actor_email,
+        details=details_str,
+    )
 
     log = AuditLog(
         user_id=user_id,
@@ -119,6 +153,10 @@ def log_activity(email, action, filename=None, status="Success", user_id=None, r
         risk_score=risk_score,
         risk_level=risk_level,
         timestamp=timestamp,
+        reason=reason,
+        actor_email=actor_email,
+        details=details_str,
+        metadata_hash=meta_hash,
         previous_hash=previous_hash,
         current_hash=current_hash,
     )
@@ -149,6 +187,10 @@ def archive_audit_record(log):
         "status": log.status,
         "risk_score": log.risk_score,
         "risk_level": log.risk_level,
+        "reason": log.reason,
+        "actor_email": log.actor_email,
+        "details": log.details,
+        "metadata_hash": log.metadata_hash,
         "timestamp": log.timestamp.isoformat() if log.timestamp else None,
         "previous_hash": log.previous_hash,
         "current_hash": log.current_hash,
@@ -177,6 +219,7 @@ def verify_chain():
     prev = GENESIS_HASH
     for log in logs:
         if log.previous_hash != prev:
+            logger.error("[AUDIT] Audit log integrity verification failed (broken_entry_id=%s)", log.id)
             return False, log.id
         recomputed = compute_log_hash(
             prev,
@@ -203,7 +246,20 @@ def verify_chain():
                 str(log.filename or ""),
             ])
             if hashlib.sha256(legacy_canonical.encode("utf-8")).hexdigest() != log.current_hash:
+                logger.error("[AUDIT] Audit log integrity verification failed (broken_entry_id=%s)", log.id)
+                return False, log.id
+        # Verify extended metadata hash when present
+        if log.metadata_hash:
+            expected_meta = compute_metadata_hash(
+                log.current_hash,
+                reason=log.reason,
+                actor_email=log.actor_email,
+                details=log.details,
+            )
+            if expected_meta != log.metadata_hash:
+                logger.error("[AUDIT] Audit log metadata verification failed (broken_entry_id=%s)", log.id)
                 return False, log.id
         prev = log.current_hash
+    logger.info("[AUDIT] Audit log integrity verification completed (valid=True, entries=%d)", len(logs))
     return True, None
 

@@ -28,3 +28,24 @@ local_bucket/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Private files and deployment configuration
+.env
+.env.*
+!.env.example
+venv/
+venv311/
+.venv/
+__pycache__/
+*.pyc
+instance/
+uploads/
+backups/
+*.db
+*.sqlite
+*.sqlite3
+*.bak
+*.pem
+*.key
+*.log
+

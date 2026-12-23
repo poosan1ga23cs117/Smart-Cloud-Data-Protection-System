@@ -54,7 +54,7 @@
 
         <h2 id="formTitle">Login</h2>
 
-        <div class="toggle">
+        <div class="toggle" id="authToggle">
 
             <button id="loginBtn" class="active" onclick="showLogin()">
                 Login
@@ -86,6 +86,7 @@
         </div>
 
         <button
+            id="continueBtn"
             class="primary-btn"
             onclick="handleAction()">
 
@@ -93,13 +94,39 @@
 
         </button>
 
-        <div id="unlockSection" style="display:none; margin-top:10px;">
+        <div id="forgotSection" style="display:none; margin-top:10px;">
 
-            <p style="color:#64748B; font-size:13px;">
-                Enter your email to receive an unlock OTP.
+            <p style="color:#94A3B8; font-size:13px; margin-bottom:12px;">
+                Enter your registered email address to receive a 6-digit verification OTP.
             </p>
 
             <button
+                id="forgotBtn"
+                class="primary-btn"
+                onclick="requestPasswordReset()">
+
+                Send Verification OTP
+
+            </button>
+
+            <p style="margin-top:12px; font-size:13px; text-align:center;">
+                <a href="#"
+                   id="backToLoginLink"
+                   onclick="backToLogin(event)">
+                   &larr; Back to Login
+                </a>
+            </p>
+
+        </div>
+
+        <div id="unlockSection" style="display:none; margin-top:10px;">
+
+            <p style="color:#94A3B8; font-size:13px; margin-bottom:8px;">
+                Enter your email above to receive an account unlock OTP.
+            </p>
+
+            <button
+                id="unlockBtn"
                 class="upload-btn"
                 onclick="requestUnlock()">
 
@@ -109,15 +136,41 @@
 
         </div>
 
+        <div id="suspendedAlert" class="suspended-alert-box" style="display:none;" role="alert">
+            <div class="suspended-alert-header">
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#DC2626" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" style="flex-shrink:0;">
+                    <path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/>
+                    <line x1="12" y1="8" x2="12" y2="12"/>
+                    <line x1="12" y1="16" x2="12.01" y2="16"/>
+                </svg>
+                <h4 id="suspendedTitle" class="suspended-alert-title">ACCOUNT SUSPENDED</h4>
+            </div>
+            <p id="suspendedMessage" class="suspended-alert-msg">
+                Your account has been suspended by the administrator. You are currently not permitted to access Smart Cloud services.
+            </p>
+            <div class="suspended-alert-meta">
+                <div><strong>Account Status:</strong> <span id="suspendedStatus">Suspended</span></div>
+                <div><strong>Access Status:</strong> <span id="suspendedAccess">Restricted</span></div>
+            </div>
+            <p id="suspendedRecovery" class="suspended-alert-footer">
+                Please contact your administrator to restore access. Only an authorized administrator can reactivate your account.
+            </p>
+        </div>
+
         <p id="msg"></p>
 
-        <p style="margin-top:14px; font-size:13px;">
+        <div style="margin-top:14px; font-size:13px; display:flex; justify-content:space-between; gap:12px;">
+            <a href="#"
+               id="forgotLink"
+               onclick="toggleForgot(event)">
+               Forgot Password?
+            </a>
             <a href="#"
                id="unlockLink"
                onclick="toggleUnlock(event)">
-               Forgot password? Or account locked?
+               Unlock Account
             </a>
-        </p>
+        </div>
 
     </div>
 
@@ -127,19 +180,117 @@
 
 let mode = "login";
 
+function toggleForgot(e) {
+
+    e.preventDefault();
+
+    const forgotSec = document.getElementById("forgotSection");
+    const show = forgotSec.style.display === "none";
+
+    if (!show) {
+        backToLogin(e);
+        return;
+    }
+
+    mode = "forgot";
+    hideSuspendedAlert();
+
+    document.getElementById("formTitle").innerHTML = "Forgot Password";
+    document.getElementById("password").style.display = "none";
+    document.getElementById("confirmSection").style.display = "none";
+    document.getElementById("continueBtn").style.display = "none";
+    document.getElementById("unlockSection").style.display = "none";
+    document.getElementById("forgotSection").style.display = "block";
+    document.getElementById("loginBtn").classList.remove("active");
+    document.getElementById("registerBtn").classList.remove("active");
+    document.getElementById("msg").innerHTML = "";
+    document.getElementById("forgotLink").innerHTML = "Back to Login";
+    document.getElementById("unlockLink").innerHTML = "Unlock Account";
+
+}
+
+function backToLogin(e) {
+
+    if (e) e.preventDefault();
+    showLogin();
+
+}
+
 function toggleUnlock(e) {
 
     e.preventDefault();
 
     const sec = document.getElementById("unlockSection");
-
     const show = sec.style.display === "none";
 
+    if (mode === "forgot") {
+        showLogin();
+    }
+
     sec.style.display = show ? "block" : "none";
+    document.getElementById("forgotSection").style.display = "none";
 
     document.getElementById("unlockLink").innerHTML = show
-        ? "Hide unlock option"
-        : "Forgot password? Or account locked?";
+        ? "Hide Unlock Account"
+        : "Unlock Account";
+    document.getElementById("forgotLink").innerHTML = "Forgot Password?";
+
+}
+
+async function requestPasswordReset() {
+
+    const email = document.getElementById("email").value.trim();
+    const msg = document.getElementById("msg");
+    const btn = document.getElementById("forgotBtn");
+
+    if (email === "") {
+
+        msg.innerHTML = "Enter your registered email first.";
+        showToast("Enter your registered email first.", "warning");
+        return;
+
+    }
+
+    btn.disabled = true;
+    msg.innerHTML = "Sending password reset OTP...";
+
+    try {
+
+        const res = await fetch("/forgot_password", {
+
+            method: "POST",
+
+            headers: { "Content-Type": "application/json" },
+
+            body: JSON.stringify({ email: email })
+
+        });
+
+        const data = await res.json();
+
+        if (res.ok || data.password_reset_required) {
+
+            msg.innerHTML = data.message;
+            showToast(data.message, "info");
+            window.location.href =
+                data.redirect_url ||
+                ("/verify_otp?mode=password_reset&email=" + encodeURIComponent(email));
+
+        } else {
+
+            btn.disabled = false;
+            msg.innerHTML = data.message || "Failed to send password reset OTP.";
+            showToast(data.message || "Failed to send password reset OTP.", "error");
+
+        }
+
+    } catch (err) {
+
+        btn.disabled = false;
+        msg.innerHTML = "Failed to request password reset.";
+        showToast("Failed to request password reset.", "error");
+
+    }
 
 }
 
@@ -152,6 +303,7 @@ async function requestUnlock() {
     if (email === "") {
 
         msg.innerHTML = "Enter your email first.";
+        showToast("Enter your email first.", "warning");
 
         return;
 
@@ -175,6 +327,7 @@ async function requestUnlock() {
 
         if (data.unlock_required) {
 
+            showToast(data.message || "Unlock OTP sent.", "info");
             window.location.href =
 
                 "/verify_otp?mode=unlock&email=" +
@@ -184,6 +337,7 @@ async function requestUnlock() {
         } else {
 
             msg.innerHTML = data.message;
+            showToast(data.message || "Failed to request unlock.", "error");
 
         }
 
@@ -192,18 +346,34 @@ async function requestUnlock() {
         console.log(err);
 
         msg.innerHTML = "Failed to request unlock.";
+        showToast("Failed to request unlock.", "error");
 
     }
 
+}
+
+function hideSuspendedAlert() {
+    const box = document.getElementById("suspendedAlert");
+    if (box) box.style.display = "none";
 }
 
 function showLogin(){
 
     mode = "login";
 
+    hideSuspendedAlert();
+
     document.getElementById("formTitle").innerHTML = "Login";
 
+    document.getElementById("password").style.display = "block";
+
     document.getElementById("confirmSection").style.display = "none";
+
+    document.getElementById("continueBtn").style.display = "block";
+
+    document.getElementById("forgotSection").style.display = "none";
+
+    document.getElementById("forgotLink").innerHTML = "Forgot Password?";
 
     document.getElementById("loginBtn").classList.add("active");
 
@@ -217,9 +387,23 @@ function showRegister(){
 
     mode = "register";
 
+    hideSuspendedAlert();
+
     document.getElementById("formTitle").innerHTML = "Register";
 
+    document.getElementById("password").style.display = "block";
+
     document.getElementById("confirmSection").style.display = "block";
+
+    document.getElementById("continueBtn").style.display = "block";
+
+    document.getElementById("forgotSection").style.display = "none";
+
+    document.getElementById("unlockSection").style.display = "none";
+
+    document.getElementById("forgotLink").innerHTML = "Forgot Password?";
+
+    document.getElementById("unlockLink").innerHTML = "Unlock Account";
 
     document.getElementById("registerBtn").classList.add("active");
 
@@ -231,6 +415,10 @@ function showRegister(){
 
 async function handleAction(){
 
+    if (mode === "forgot") {
+        return requestPasswordReset();
+    }
+
     const email = document.getElementById("email").value.trim();
 
     const password = document.getElementById("password").value;
@@ -240,11 +428,13 @@ async function handleAction(){
     if(email === "" || password === ""){
 
         msg.innerHTML = "Please enter email and password.";
+        showToast("Please enter email and password.", "warning");
 
         return;
 
     }
 
+    hideSuspendedAlert();
     msg.innerHTML = "Processing...";
 
     if(mode === "login"){
@@ -268,32 +458,55 @@ async function handleAction(){
 
         msg.innerHTML = data.message;
 
-        if(res.ok){
+        if(data.account_suspended){
 
-            window.location.href =
-                "/dashboard/" + encodeURIComponent(data.email);
+            msg.innerHTML = "";
+            const box = document.getElementById("suspendedAlert");
+            if (box) {
+                document.getElementById("suspendedTitle").textContent = data.title || "ACCOUNT SUSPENDED";
+                document.getElementById("suspendedMessage").textContent = data.message;
+                document.getElementById("suspendedStatus").textContent = data.account_status || "Suspended";
+                document.getElementById("suspendedAccess").textContent = data.access_status || "Restricted";
+                document.getElementById("suspendedRecovery").textContent =
+                    data.recovery || "Please contact your administrator to restore access. Only an authorized administrator can reactivate your account.";
+                box.style.display = "block";
+            }
+            showToast(data.message, "error", 6000);
 
         } else if(data.unlock_required){
+
+            showToast(data.message, "warning");
 
             window.location.href =
                 "/verify_otp?mode=unlock&email=" +
                 encodeURIComponent(data.email);
 
-        } else if(data.otp_required){
+        } else if(res.status === 202 || data.otp_required){
+
+            showToast(data.message, "info");
 
             window.location.href =
                 "/verify_otp?mode=login&email=" +
-                encodeURIComponent(data.email);
+                encodeURIComponent(data.email || email);
 
         } else if(data.verification_required){
+
+            showToast(data.message, "info");
 
             window.location.href =
                 "/verify_otp?mode=register&email=" +
                 encodeURIComponent(data.email);
 
-        } else if(res.status === 429){
+        } else if(res.ok && res.status === 200){
 
-            msg.innerHTML = data.message || "Too many attempts. Try again later.";
+            showToast("Login successful. Redirecting...", "success");
+
+            window.location.href =
+                "/dashboard/" + encodeURIComponent(data.email);
+
+        } else {
+
+            showToast(data.message || "Login failed.", "error");
 
         }
 
@@ -307,6 +520,7 @@ async function handleAction(){
         if(password !== confirmPassword){
 
             msg.innerHTML = "Passwords do not match.";
+            showToast("Passwords do not match.", "warning");
 
             return;
 
@@ -315,6 +529,7 @@ async function handleAction(){
         if(password.length < 8){
 
             msg.innerHTML = "Password must be at least 8 characters.";
+            showToast("Password must be at least 8 characters.", "warning");
 
             return;
 
@@ -341,14 +556,16 @@ async function handleAction(){
 
         if(res.ok){
 
+            showToast(data.message || "Registration successful! Verification OTP sent.", "success");
+
             // Step 2: first-time email verification
             window.location.href =
                 "/verify_otp?mode=register&email=" +
                 encodeURIComponent(data.email);
 
-        } else if(res.status === 429){
+        } else {
 
-            msg.innerHTML = data.message || "Too many registrations. Try again later.";
+            showToast(data.message || "Registration failed.", "error");
 
         }
 
@@ -357,6 +574,8 @@ async function handleAction(){
 }
 
 </script>
+
+<script src="{{ url_for('static', filename='toast.js') }}"></script>
 
 </body>
 </html>

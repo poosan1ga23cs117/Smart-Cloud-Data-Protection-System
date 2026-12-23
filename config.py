@@ -93,16 +93,49 @@ class Config:
     # ---------------- MFA ----------------
     MFA_REQUIRED = os.getenv("MFA_REQUIRED", "true").lower() == "true"
     OTP_TTL_SECONDS = int(os.getenv("OTP_TTL_SECONDS", "300"))
-    # Max wrong OTP attempts before a new OTP is issued + sent.
+    # Max wrong OTP attempts before challenge fails / alerts.
     OTP_MAX_ATTEMPTS = int(os.getenv("OTP_MAX_ATTEMPTS", "3"))
     # Max manual OTP resends before the user must wait / login again.
     OTP_MAX_RESENDS = int(os.getenv("OTP_MAX_RESENDS", "3"))
     # Account unlock OTP expiry (10 minutes).
     UNLOCK_OTP_TTL_SECONDS = int(os.getenv("UNLOCK_OTP_TTL_SECONDS", "600"))
+    # Short-lived single-use authorization TTL after step-up OTP verification.
+    STEPUP_AUTH_TTL_SECONDS = int(os.getenv("STEPUP_AUTH_TTL_SECONDS", "60"))
+
+    # ---------------- Risk Based Authentication ----------------
+    RISK_MIN_SCORE = 0
+    RISK_MAX_SCORE = 100
+    RISK_MEDIUM_THRESHOLD = int(os.getenv("RISK_MEDIUM_THRESHOLD", "40"))
+    RISK_HIGH_THRESHOLD = int(os.getenv("RISK_HIGH_THRESHOLD", "80"))
+    RISK_WRONG_PASSWORD_DELTA = int(os.getenv("RISK_WRONG_PASSWORD_DELTA", "20"))
+    RISK_INVALID_OTP_DELTA = int(os.getenv("RISK_INVALID_OTP_DELTA", "15"))
+    RISK_UNAUTHORIZED_ACCESS_DELTA = int(os.getenv("RISK_UNAUTHORIZED_ACCESS_DELTA", "25"))
+    RISK_PERMISSION_DENIED_DELTA = int(os.getenv("RISK_PERMISSION_DENIED_DELTA", "15"))
+    RISK_RATE_LIMIT_DELTA = int(os.getenv("RISK_RATE_LIMIT_DELTA", "15"))
+    RISK_BULK_ACCESS_DELTA = int(os.getenv("RISK_BULK_ACCESS_DELTA", "25"))
+    # Safe risk score after verified recovery (strictly below high threshold).
+    RISK_RECOVERY_SCORE = int(os.getenv("RISK_RECOVERY_SCORE", "50"))
 
     # ---------------- Account Lock ----------------
     MAX_FAILED_ATTEMPTS = int(os.getenv("MAX_FAILED_ATTEMPTS", "5"))
     LOCK_DURATION_MINUTES = int(os.getenv("LOCK_DURATION_MINUTES", "30"))
+
+    # ---------------- Bulk File Access Protection ----------------
+    BULK_ACCESS_MAX_FILES = int(os.getenv("BULK_ACCESS_MAX_FILES", "10"))
+    BULK_ACCESS_WINDOW_SECONDS = int(os.getenv("BULK_ACCESS_WINDOW_SECONDS", "60"))
+
+    # ---------------- Alert Deduplication / Cooldown ----------------
+    ALERT_COOLDOWN_SECONDS = int(os.getenv("ALERT_COOLDOWN_SECONDS", "120"))
+
+    # ---------------- CSRF Protection ----------------
+    CSRF_ENABLED = os.getenv("CSRF_ENABLED", "true").lower() == "true"
+    WTF_CSRF_ENABLED = CSRF_ENABLED
+
+    # ---------------- Reverse Proxy / Client IP ----------------
+    # Only trust X-Forwarded-For when explicitly deployed behind a reverse
+    # proxy (e.g. Nginx on AWS EC2).
+    TRUST_PROXY_HEADERS = os.getenv("TRUST_PROXY_HEADERS", "false").lower() == "true"
+    TRUSTED_PROXY_COUNT = int(os.getenv("TRUSTED_PROXY_COUNT", "1"))
 
     # ---------------- File Fragmentation ----------------
     FRAGMENT_SIZE_BYTES = int(os.getenv("FRAGMENT_SIZE_BYTES", str(4 * 1024 * 1024)))

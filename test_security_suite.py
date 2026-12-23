@@ -105,6 +105,10 @@ class ZeroTrustSecurityTests(unittest.TestCase):
         else:
             user.account_locked = False
             user.failed_attempts = 0
+            user.risk_score = 0
+            user.lock_reason = None
+            user.locked_by = None
+            user.locked_until = None
             db.session.commit()
 
         resp = self.client.post("/login", json={"email": email, "password": "WrongPassword!"})
@@ -183,6 +187,10 @@ class ZeroTrustSecurityTests(unittest.TestCase):
         else:
             user.account_locked = False
             user.failed_attempts = 0
+            user.risk_score = 0
+            user.lock_reason = None
+            user.locked_by = None
+            user.locked_until = None
             db.session.commit()
 
         # Submit 3 wrong passwords
@@ -208,9 +216,13 @@ class ZeroTrustSecurityTests(unittest.TestCase):
         else:
             user.account_locked = False
             user.failed_attempts = 0
+            user.risk_score = 0
+            user.lock_reason = None
+            user.locked_by = None
+            user.locked_until = None
             db.session.commit()
 
-        # Exceed MAX_FAILED_ATTEMPTS (5) across requests
+        # Exceed MAX_FAILED_ATTEMPTS / risk threshold (80) across requests
         resp = None
         for i in range(5):
             resp = self.client.post(
@@ -222,8 +234,9 @@ class ZeroTrustSecurityTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 403)
         user = User.query.filter_by(email=email).first()
         self.assertTrue(user.account_locked)
-        self.assertIsNotNone(user.locked_until)
-        print("[PASS] Test 6: Account lockout triggered after 5 failed attempts")
+        # High-risk policy lock (risk >= 80) does not auto-expire until recovery
+        self.assertGreaterEqual(user.risk_score, 80)
+        print("[PASS] Test 6: Account lockout triggered by risk threshold / failed attempts")
 
     # ------------------------------------------------------------
     # 7. Session expiration
@@ -301,11 +314,16 @@ class ZeroTrustSecurityTests(unittest.TestCase):
         self.assertEqual(resp.status_code, 202)
         self.assertTrue(resp.get_json()["download_otp_required"])
 
-        # Step 2: Authorize download via single-use authorization token
-        record = File.query.filter_by(email=email, filename="confidential_a.pdf").order_by(File.id.desc()).first()
+        # Step 2: Authorize download via server-side single-use Step-Up OTP challenge
+        from models import StepUpChallenge
+        from security import authorize_stepup_challenge
+        ch = StepUpChallenge.query.filter_by(user_id=user.id, intent="download", status="pending").order_by(StepUpChallenge.created_at.desc()).first()
+        self.assertIsNotNone(ch)
+        auth_token = authorize_stepup_challenge(ch)
         with self.client.session_transaction() as sess:
+            sess["download_auth_token"] = auth_token
             sess["download_authorized"] = "confidential_a.pdf"
-            sess["download_authorized_file_id"] = record.id
+            sess["download_authorized_file_id"] = ch.file_id
 
         resp_dl = self.client.get(f"/download/{email}/confidential_a.pdf")
         self.assertEqual(resp_dl.status_code, 200)
@@ -323,6 +341,11 @@ class ZeroTrustSecurityTests(unittest.TestCase):
             user_b.set_password("PasswordB123!")
             db.session.add(user_b)
             db.session.commit()
+
+        user_b.account_locked = False
+        user_b.account_status = "active"
+        user_b.risk_score = 0
+        db.session.commit()
 
         # User B queries their own files list
         with self.client.session_transaction() as sess:
@@ -348,6 +371,9 @@ class ZeroTrustSecurityTests(unittest.TestCase):
     def test_11_user_b_cannot_download_user_a_file(self):
         email_b = "user_b@scdp.local"
         user_b = User.query.filter_by(email=email_b).first()
+        user_b.account_locked = False
+        user_b.risk_score = 0
+        db.session.commit()
 
         with self.client.session_transaction() as sess:
             sess["email"] = email_b
@@ -371,6 +397,9 @@ class ZeroTrustSecurityTests(unittest.TestCase):
     def test_12_user_b_cannot_delete_user_a_file(self):
         email_b = "user_b@scdp.local"
         user_b = User.query.filter_by(email=email_b).first()
+        user_b.account_locked = False
+        user_b.risk_score = 0
+        db.session.commit()
 
         record_a = File.query.filter_by(email="user_a@scdp.local", filename="confidential_a.pdf").first()
         self.assertIsNotNone(record_a)

@@ -31,7 +31,7 @@ import shutil
 
 from config import Config
 
-logger = logging.getLogger(__name__)
+logger = logging.getLogger("s3_manager")
 
 # ------------------------------------------------------------
 # Backend resolution (environment-driven, never hardcoded)
@@ -59,9 +59,15 @@ LOCAL_BUCKET_ROOT = Config.UPLOAD_FOLDER
 # ------------------------------------------------------------
 
 def _local_path(key):
-    """Maps an object key to a filesystem path (no traversal)."""
-    safe = key.replace("\\", "/").lstrip("/")
-    return os.path.join(LOCAL_BUCKET_ROOT, safe)
+    """Maps an object key to a filesystem path (strict traversal protection)."""
+    safe = str(key or "").replace("\\", "/").lstrip("/")
+    if not safe or ".." in safe.split("/") or "\x00" in safe:
+        raise ValueError("Invalid storage object key.")
+    root = os.path.realpath(LOCAL_BUCKET_ROOT)
+    candidate = os.path.realpath(os.path.join(root, safe))
+    if candidate != root and not candidate.startswith(root + os.sep):
+        raise ValueError("Invalid storage object path.")
+    return candidate
 
 
 class _LocalBucket:
@@ -163,13 +169,10 @@ def upload_file(local_file_path, s3_file_name):
             )
             return True
         except Exception as exc:  # noqa: BLE001
-            # Log the real exception (NoSuchBucket, missing credentials,
-            # network outage...) then gracefully store the encrypted file
-            # locally instead of crashing the upload.
-            logger.error(
-                "AWS storage unavailable: %s. "
-                "Saving encrypted file locally.",
-                exc,
+            # Log only safe error type (never keys/secrets) and fall back locally.
+            logger.warning(
+                "[CLOUD STORAGE] Amazon S3 upload unavailable (%s); falling back to local storage",
+                type(exc).__name__,
             )
     _local_upload(local_file_path, s3_file_name)
     return False
@@ -180,16 +183,16 @@ def download_file(s3_file_name, local_file_path):
     if USE_S3 and s3 is not None:
         try:
             s3.download_file(BUCKET, s3_file_name, local_file_path)
-            return
+            return True
         except Exception as exc:  # noqa: BLE001
             logger.warning(
-                "S3 download failed for '%s': %s. Trying local storage.",
-                s3_file_name,
-                exc,
+                "[CLOUD STORAGE] Amazon S3 download failed (%s); checking local storage",
+                type(exc).__name__,
             )
     if os.path.exists(_local_path(s3_file_name)):
         _local_download(s3_file_name, local_file_path)
-        return
+        return False
+    logger.error("[CLOUD STORAGE] Encrypted fragment missing from Amazon S3 and local storage")
     raise FileNotFoundError(
         f"Object '{s3_file_name}' not found in S3 or local storage."
     )
